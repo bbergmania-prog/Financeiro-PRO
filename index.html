@@ -4,7 +4,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Financeiro Pro</title>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
         :root {
             --primary: #2563eb;
@@ -74,6 +73,8 @@
         
         .chart-container { margin-top: 20px; height: 250px; }
         .summary-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        .chart-container canvas { width: 100%; height: 100%; display: block; }
+        button.btn-add.btn-sec { background: #64748b; margin-top: 10px; }
     </style>
 </head>
 <body>
@@ -140,6 +141,13 @@
 
     <div id="aba-extrato" class="container">
         <div class="card">
+            <h3 style="margin-top:0">Backup dos dados</h3>
+            <p id="info-backup" style="font-size:.85rem;color:#64748b;margin-top:0"></p>
+            <button class="btn-add" onclick="exportarBackup()">Exportar backup</button>
+            <button class="btn-add btn-sec" onclick="document.getElementById('arq-backup').click()">Importar backup</button>
+            <input type="file" id="arq-backup" accept=".json,application/json" style="display:none" onchange="importarBackup(this)">
+        </div>
+        <div class="card">
             <label>Filtrar por Mês/Ano</label>
             <input type="month" id="filtro-mes" onchange="renderizarExtratoGeral()">
         </div>
@@ -155,184 +163,288 @@
     </nav>
 
     <script>
-        let dados = JSON.parse(localStorage.getItem('financas_app')) || { clientes: [], fornecedores: [], pendencias: [] };
+        const CHAVE = 'financas_app'; // mesma chave de antes: os dados atuais continuam sendo lidos
+        const TIPOS = ['clientes', 'fornecedores', 'pendencias'];
+
+        // ---------- Utilidades ----------
+        const parse = s => Number(String(s ?? '').replace(',', '.'));
+        const num = v => { const n = parse(v); return isFinite(n) ? n : 0; };
+        const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const brl = n => 'R$' + n.toFixed(2);
+        const fmtData = d => d ? d.split('-').reverse().join('/') : 'sem data';
+        const hojeLocal = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+        let ultimoId = 0;
+        const novoId = () => (ultimoId = Math.max(Date.now(), ultimoId + 1));
+
+        // ---------- Dados (leitura segura) ----------
+        function normalizar(d) {
+            const r = { clientes: [], fornecedores: [], pendencias: [] };
+            const usados = new Set();
+            let seq = Date.now();
+            TIPOS.forEach(t => {
+                const arr = d && Array.isArray(d[t]) ? d[t] : [];
+                arr.forEach(i => {
+                    if (!i || typeof i !== 'object') return;
+                    let id = Number(i.id);
+                    while (!id || usados.has(id)) id = ++seq;
+                    usados.add(id);
+                    const item = {
+                        id,
+                        data: typeof i.data === 'string' ? i.data : '',
+                        nome: String(i.nome ?? ''),
+                        prod: String(i.prod ?? ''),
+                        qtd: num(i.qtd),
+                        valor: num(i.valor)
+                    };
+                    if (t === 'pendencias') item.status = i.status === 'pago' ? 'pago' : 'pendente';
+                    r[t].push(item);
+                });
+            });
+            return r;
+        }
+
+        function carregarDados() {
+            const vazio = { clientes: [], fornecedores: [], pendencias: [] };
+            let bruto = null;
+            try { bruto = localStorage.getItem(CHAVE); } catch (e) { return vazio; }
+            if (!bruto) return vazio;
+            try {
+                return normalizar(JSON.parse(bruto));
+            } catch (e) {
+                // guarda uma cópia do que existia para não perder nada
+                try { localStorage.setItem(CHAVE + '_corrompido', bruto); } catch (_) {}
+                setTimeout(() => alert('Não foi possível ler os dados salvos. Uma cópia foi guardada para recuperação.'), 300);
+                return vazio;
+            }
+        }
+
+        let dados = carregarDados();
+
+        function gravar() {
+            try { localStorage.setItem(CHAVE, JSON.stringify(dados)); return true; }
+            catch (e) { alert('Não foi possível salvar (armazenamento cheio ou bloqueado). Exporte um backup.'); return false; }
+        }
+
+        // ---------- Navegação ----------
+        const ABAS = { 'aba-cliente': 'clientes', 'aba-fornecedor': 'fornecedores', 'aba-pendencias': 'pendencias' };
 
         function showTab(tabId, btn) {
             document.querySelectorAll('.container').forEach(c => c.classList.remove('active'));
             document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
             document.getElementById(tabId).classList.add('active');
             btn.classList.add('active');
-            renderizarListas();
+            if (ABAS[tabId]) renderLista(ABAS[tabId]); // só desenha a lista da aba aberta
         }
 
+        function atualizarTelasAbertas() {
+            if (document.getElementById('aba-dashboard').classList.contains('active')) renderizarDashboard();
+            if (document.getElementById('aba-extrato').classList.contains('active')) renderizarExtratoGeral();
+        }
+
+        // ---------- Cadastro / edição / exclusão ----------
         function salvar(tipo) {
-            let item = {};
-            if(tipo === 'cliente') {
-                item = { id: Date.now(), data: document.getElementById('c-data').value, nome: document.getElementById('c-nome').value, prod: document.getElementById('c-prod').value, qtd: Number(document.getElementById('c-qtd').value), valor: Number(document.getElementById('c-val').value) };
-                dados.clientes.push(item);
-            } else if(tipo === 'fornecedor') {
-                item = { id: Date.now(), data: document.getElementById('f-data').value, nome: document.getElementById('f-nome').value, prod: document.getElementById('f-prod').value, qtd: Number(document.getElementById('f-qtd').value), valor: Number(document.getElementById('f-val').value) };
-                dados.fornecedores.push(item);
-            } else if(tipo === 'pendencia') {
-                item = { id: Date.now(), data: document.getElementById('p-data').value, nome: document.getElementById('p-nome').value, prod: document.getElementById('p-prod').value, qtd: Number(document.getElementById('p-qtd').value), valor: Number(document.getElementById('p-val').value), status: document.getElementById('p-status').value };
-                dados.pendencias.push(item);
-            }
-            
-            localStorage.setItem('financas_app', JSON.stringify(dados));
-            renderizarListas();
-            alert("Salvo com sucesso!");
+            const p = { cliente: 'c', fornecedor: 'f', pendencia: 'p' }[tipo];
+            const lista = { cliente: 'clientes', fornecedor: 'fornecedores', pendencia: 'pendencias' }[tipo];
+            const g = campo => document.getElementById(p + '-' + campo).value;
+            if (!g('data')) { alert('Informe a data.'); return; }
+
+            const item = { id: novoId(), data: g('data'), nome: g('nome').trim(), prod: g('prod').trim(), qtd: num(g('qtd')), valor: num(g('val')) };
+            if (tipo === 'pendencia') item.status = g('status');
+
+            dados[lista].push(item);
+            if (!gravar()) { dados[lista].pop(); return; }
+            renderLista(lista);
+            alert('Salvo com sucesso!');
         }
 
         function excluir(tipo, id) {
-            if(confirm("Deseja excluir?")) {
-                dados[tipo] = dados[tipo].filter(i => i.id !== id);
-                localStorage.setItem('financas_app', JSON.stringify(dados));
-                renderizarListas();
-                if(document.getElementById('aba-dashboard').classList.contains('active')) renderizarDashboard();
-                if(document.getElementById('aba-extrato').classList.contains('active')) renderizarExtratoGeral();
-            }
+            if (!confirm('Deseja excluir?')) return;
+            dados[tipo] = dados[tipo].filter(i => i.id !== id);
+            gravar();
+            renderLista(tipo);
+            atualizarTelasAbertas();
         }
 
         function editar(tipo, id) {
-            let item = dados[tipo].find(i => i.id === id);
-            let novaQtd = prompt("Nova Quantidade:", item.qtd);
-            let novoVal = prompt("Novo Valor:", item.valor);
-            if(tipo === 'pendencias') {
-                let novoStatus = confirm("Marcar como PAGO? (OK para Pago, Cancelar para Pendente)") ? 'pago' : 'pendente';
-                item.status = novoStatus;
+            const item = dados[tipo].find(i => i.id === id);
+            if (!item) return;
+            const q = prompt('Nova Quantidade:', item.qtd);
+            const v = prompt('Novo Valor:', item.valor);
+            if (tipo === 'pendencias') {
+                item.status = confirm('Marcar como PAGO? (OK para Pago, Cancelar para Pendente)') ? 'pago' : 'pendente';
             }
-            if(novaQtd !== null) item.qtd = Number(novaQtd);
-            if(novoVal !== null) item.valor = Number(novoVal);
-            
-            localStorage.setItem('financas_app', JSON.stringify(dados));
-            renderizarListas();
-            renderizarExtratoGeral();
+            if (q !== null && q.trim() !== '' && isFinite(parse(q))) item.qtd = parse(q);
+            if (v !== null && v.trim() !== '' && isFinite(parse(v))) item.valor = parse(v);
+            gravar();
+            renderLista(tipo);
+            atualizarTelasAbertas();
         }
 
-        function renderizarListas() {
-            // Renderiza Cliente
-            const listaC = document.getElementById('lista-cliente');
-            listaC.innerHTML = "<h3>Extrato Clientes</h3>";
-            dados.clientes.sort((a,b) => new Date(b.data) - new Date(a.data)).forEach(i => {
-                listaC.innerHTML += `
-                    <div class="extrato-item">
-                        <b>${i.data.split('-').reverse().join('/')}</b> - ${i.nome}<br>
-                        ${i.prod} | ${i.qtd}x R$${i.valor.toFixed(2)} = <b>R$${(i.qtd * i.valor).toFixed(2)}</b>
-                        <div class="item-actions">
-                            <button class="btn-edit" onclick="editar('clientes', ${i.id})">Editar</button>
-                            <button class="btn-del" onclick="excluir('clientes', ${i.id})">Excluir</button>
-                        </div>
-                    </div>`;
+        // ---------- Listas ----------
+        function renderLista(tipo) {
+            const alvo = { clientes: 'lista-cliente', fornecedores: 'lista-fornecedor', pendencias: 'lista-pendencia' }[tipo];
+            const titulo = { clientes: 'Extrato Clientes', fornecedores: 'Extrato Fornecedores', pendencias: 'Extrato Pendências' }[tipo];
+            const ordenados = [...dados[tipo]].sort((a, b) => b.data.localeCompare(a.data));
+
+            const itens = ordenados.map(i => {
+                let corpo, estilo = '', rotuloEditar = 'Editar';
+                if (tipo === 'clientes') {
+                    corpo = `<b>${fmtData(i.data)}</b> - ${esc(i.nome)}<br>${esc(i.prod)} | ${i.qtd}x ${brl(i.valor)} = <b>${brl(i.qtd * i.valor)}</b>`;
+                } else if (tipo === 'fornecedores') {
+                    estilo = ' style="border-left-color: #6366f1"';
+                    corpo = `<b>${fmtData(i.data)}</b> - ${esc(i.nome)}<br>${esc(i.prod)} | Qtd: ${i.qtd} | Valor: <b>${brl(i.valor)}</b>`;
+                } else {
+                    estilo = ` style="border-left-color: ${i.status === 'pago' ? '#10b981' : '#f59e0b'}"`;
+                    rotuloEditar = 'Editar/Status';
+                    corpo = `<b>${fmtData(i.data)}</b> - ${esc(i.nome)} (${i.status.toUpperCase()})<br>Total: <b>${brl(i.qtd * i.valor)}</b>`;
+                }
+                return `<div class="extrato-item"${estilo}>${corpo}
+                    <div class="item-actions">
+                        <button class="btn-edit" onclick="editar('${tipo}', ${i.id})">${rotuloEditar}</button>
+                        <button class="btn-del" onclick="excluir('${tipo}', ${i.id})">Excluir</button>
+                    </div></div>`;
             });
 
-            // Renderiza Fornecedor
-            const listaF = document.getElementById('lista-fornecedor');
-            listaF.innerHTML = "<h3>Extrato Fornecedores</h3>";
-            dados.fornecedores.sort((a,b) => new Date(b.data) - new Date(a.data)).forEach(i => {
-                listaF.innerHTML += `
-                    <div class="extrato-item" style="border-left-color: #6366f1">
-                        <b>${i.data.split('-').reverse().join('/')}</b> - ${i.nome}<br>
-                        ${i.prod} | Qtd: ${i.qtd} | Valor: <b>R$${i.valor.toFixed(2)}</b>
-                        <div class="item-actions">
-                            <button class="btn-edit" onclick="editar('fornecedores', ${i.id})">Editar</button>
-                            <button class="btn-del" onclick="excluir('fornecedores', ${i.id})">Excluir</button>
-                        </div>
-                    </div>`;
-            });
-
-            // Renderiza Pendências
-            const listaP = document.getElementById('lista-pendencia');
-            listaP.innerHTML = "<h3>Extrato Pendências</h3>";
-            dados.pendencias.sort((a,b) => new Date(b.data) - new Date(a.data)).forEach(i => {
-                listaP.innerHTML += `
-                    <div class="extrato-item" style="border-left-color: ${i.status === 'pago' ? '#10b981' : '#f59e0b'}">
-                        <b>${i.data.split('-').reverse().join('/')}</b> - ${i.nome} (${i.status.toUpperCase()})<br>
-                        Total: <b>R$${(i.qtd * i.valor).toFixed(2)}</b>
-                        <div class="item-actions">
-                            <button class="btn-edit" onclick="editar('pendencias', ${i.id})">Editar/Status</button>
-                            <button class="btn-del" onclick="excluir('pendencias', ${i.id})">Excluir</button>
-                        </div>
-                    </div>`;
-            });
+            // um único innerHTML (antes era "+=" dentro do loop, o que deixava lento)
+            document.getElementById(alvo).innerHTML = `<h3>${titulo}</h3>` + itens.join('');
         }
 
-        // --- DASHBOARD LOGIC ---
-        let chartAtu, chartAnt;
-        function getDadosMes(mes, ano) {
-            let vendas = dados.clientes.filter(i => i.data.includes(`${ano}-${mes}`)).reduce((a,b) => a + (b.qtd * b.valor), 0);
-            vendas += dados.pendencias.filter(i => i.data.includes(`${ano}-${mes}`) && i.status === 'pago').reduce((a,b) => a + (b.qtd * b.valor), 0);
-            
-            let fornecedores = dados.fornecedores.filter(i => i.data.includes(`${ano}-${mes}`)).reduce((a,b) => a + b.valor, 0);
-            let liquido = vendas - fornecedores;
-            return { vendas, fornecedores, liquido };
+        // ---------- Dashboard (gráfico próprio, sem biblioteca externa) ----------
+        function getDadosMes(prefixo) { // prefixo = "AAAA-MM"
+            const doMes = i => i.data.startsWith(prefixo);
+            let vendas = dados.clientes.filter(doMes).reduce((a, b) => a + b.qtd * b.valor, 0);
+            vendas += dados.pendencias.filter(i => doMes(i) && i.status === 'pago').reduce((a, b) => a + b.qtd * b.valor, 0);
+            const fornecedores = dados.fornecedores.filter(doMes).reduce((a, b) => a + b.valor, 0);
+            return { vendas, fornecedores, liquido: vendas - fornecedores };
+        }
+
+        function desenharPizza(canvas, d) {
+            const w = canvas.clientWidth, h = canvas.clientHeight;
+            if (!w || !h) return;
+            const dpr = window.devicePixelRatio || 1;
+            canvas.width = w * dpr; canvas.height = h * dpr;
+            const ctx = canvas.getContext('2d');
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            ctx.clearRect(0, 0, w, h);
+
+            const itens = [['Vendas', d.vendas, '#10b981'], ['Fornecedores', d.fornecedores, '#ef4444']];
+            const total = itens.reduce((a, i) => a + i[1], 0);
+            const alturaLegenda = 30;
+            const r = Math.min(w, h - alturaLegenda) / 2 - 8;
+            const cx = w / 2, cy = (h - alturaLegenda) / 2;
+
+            if (total <= 0) {
+                ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fillStyle = '#e2e8f0'; ctx.fill();
+                ctx.fillStyle = '#64748b'; ctx.font = '14px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+                ctx.fillText('Sem dados no mês', cx, cy);
+            } else {
+                let ang = -Math.PI / 2;
+                itens.forEach(([, v, cor]) => {
+                    const fatia = (v / total) * Math.PI * 2;
+                    if (fatia <= 0) return;
+                    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, r, ang, ang + fatia); ctx.closePath();
+                    ctx.fillStyle = cor; ctx.fill();
+                    ang += fatia;
+                });
+            }
+
+            ctx.font = '13px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+            const textos = itens.map(i => i[0] + (total > 0 ? ' ' + Math.round((i[1] / total) * 100) + '%' : ''));
+            const larguras = textos.map(t => ctx.measureText(t).width + 18);
+            let x = (w - larguras.reduce((a, b) => a + b, 0) - 12 * (itens.length - 1)) / 2;
+            const y = h - 12;
+            itens.forEach((it, k) => {
+                ctx.fillStyle = it[2]; ctx.fillRect(x, y - 6, 12, 12);
+                ctx.fillStyle = '#1e293b'; ctx.fillText(textos[k], x + 18, y);
+                x += larguras[k] + 12;
+            });
         }
 
         function renderizarDashboard() {
             const hoje = new Date();
-            const mesAtu = String(hoje.getMonth() + 1).padStart(2, '0');
-            const anoAtu = hoje.getFullYear();
-            
-            const ontem = new Date(); ontem.setMonth(ontem.getMonth() - 1);
-            const mesAnt = String(ontem.getMonth() + 1).padStart(2, '0');
-            const anoAnt = ontem.getFullYear();
+            const pref = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+            const dAtu = getDadosMes(pref(hoje));
+            const dAnt = getDadosMes(pref(new Date(hoje.getFullYear(), hoje.getMonth() - 1, 1)));
 
-            const dAtu = getDadosMes(mesAtu, anoAtu);
-            const dAnt = getDadosMes(mesAnt, anoAnt);
-
-            // Mensagem de destaque
             const statusDiv = document.getElementById('status-atual');
             statusDiv.className = `status-badge ${dAtu.liquido >= 0 ? 'positivo' : 'negativo'}`;
             statusDiv.innerHTML = `Saldo ${dAtu.liquido >= 0 ? 'Positivo' : 'Negativo'}: R$ ${dAtu.liquido.toFixed(2)}`;
 
-            document.getElementById('dados-atual').innerHTML = `<div>Vendas: R$${dAtu.vendas.toFixed(2)}</div><div>Líquido: R$${dAtu.liquido.toFixed(2)}</div><div>Fornec: R$${dAtu.fornecedores.toFixed(2)}</div>`;
-            document.getElementById('dados-anterior').innerHTML = `<div>Vendas: R$${dAnt.vendas.toFixed(2)}</div><div>Líquido: R$${dAnt.liquido.toFixed(2)}</div><div>Fornec: R$${dAnt.fornecedores.toFixed(2)}</div>`;
+            document.getElementById('dados-atual').innerHTML = `<div>Vendas: ${brl(dAtu.vendas)}</div><div>Líquido: ${brl(dAtu.liquido)}</div><div>Fornec: ${brl(dAtu.fornecedores)}</div>`;
+            document.getElementById('dados-anterior').innerHTML = `<div>Vendas: ${brl(dAnt.vendas)}</div><div>Líquido: ${brl(dAnt.liquido)}</div><div>Fornec: ${brl(dAnt.fornecedores)}</div>`;
 
-            if(chartAtu) chartAtu.destroy();
-            if(chartAnt) chartAnt.destroy();
-
-            const config = (ctx, data) => new Chart(ctx, {
-                type: 'pie',
-                data: {
-                    labels: ['Vendas', 'Fornecedores'],
-                    datasets: [{ data: [data.vendas, data.fornecedores], backgroundColor: ['#10b981', '#ef4444'] }]
-                }
-            });
-
-            chartAtu = config(document.getElementById('chartAtual'), dAtu);
-            chartAnt = config(document.getElementById('chartAnterior'), dAnt);
+            desenharPizza(document.getElementById('chartAtual'), dAtu);
+            desenharPizza(document.getElementById('chartAnterior'), dAnt);
         }
 
+        // ---------- Extrato por mês ----------
         function renderizarExtratoGeral() {
-            const filtro = document.getElementById('filtro-mes').value; // YYYY-MM
-            if(!filtro) return;
-            const res = document.getElementById('resultado-filtro');
-            res.innerHTML = `<h2>Resumo ${filtro}</h2>`;
-            
-            let htmlCli = "<h3>Clientes</h3>";
-            let htmlFor = "<h3>Fornecedores</h3>";
-            
+            const total = TIPOS.reduce((a, t) => a + dados[t].length, 0);
+            document.getElementById('info-backup').textContent = `${total} registros salvos neste aparelho.`;
+
+            const filtro = document.getElementById('filtro-mes').value; // AAAA-MM
+            if (!filtro) return;
+            let htmlCli = '<h3>Clientes</h3>';
+            let htmlFor = '<h3>Fornecedores</h3>';
+
             dados.clientes.filter(i => i.data.startsWith(filtro)).forEach(i => {
-                htmlCli += `<div class="extrato-item">${i.data} | ${i.nome} | R$${(i.qtd*i.valor).toFixed(2)}</div>`;
+                htmlCli += `<div class="extrato-item">${i.data} | ${esc(i.nome)} | ${brl(i.qtd * i.valor)}</div>`;
             });
             dados.fornecedores.filter(i => i.data.startsWith(filtro)).forEach(i => {
-                htmlFor += `<div class="extrato-item" style="border-color: red">${i.data} | ${i.nome} | R$${i.valor.toFixed(2)}</div>`;
+                htmlFor += `<div class="extrato-item" style="border-color: red">${i.data} | ${esc(i.nome)} | ${brl(i.valor)}</div>`;
             });
 
-            const resumo = getDadosMes(filtro.split('-')[1], filtro.split('-')[0]);
-            
-            res.innerHTML += `
+            const resumo = getDadosMes(filtro);
+            document.getElementById('resultado-filtro').innerHTML = `<h2>Resumo ${filtro}</h2>
                 <div class="card">
-                    <b>Total Vendas:</b> R$${resumo.vendas.toFixed(2)}<br>
-                    <b>Total Fornecedores:</b> R$${resumo.fornecedores.toFixed(2)}<br>
-                    <b>Resultado:</b> R$${resumo.liquido.toFixed(2)}
+                    <b>Total Vendas:</b> ${brl(resumo.vendas)}<br>
+                    <b>Total Fornecedores:</b> ${brl(resumo.fornecedores)}<br>
+                    <b>Resultado:</b> ${brl(resumo.liquido)}
                 </div>
-                ${htmlCli} ${htmlFor}
-            `;
+                ${htmlCli} ${htmlFor}`;
         }
 
-        // Iniciar data nos inputs
-        document.querySelectorAll('input[type="date"]').forEach(i => i.valueAsDate = new Date());
-        renderizarListas();
+        // ---------- Backup ----------
+        function exportarBackup() {
+            const conteudo = JSON.stringify({ versao: 1, exportadoEm: new Date().toISOString(), dados }, null, 2);
+            const url = URL.createObjectURL(new Blob([conteudo], { type: 'application/json' }));
+            const a = document.createElement('a');
+            a.href = url; a.download = `backup-financeiro-${hojeLocal()}.json`;
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 2000);
+        }
+
+        function importarBackup(input) {
+            const arq = input.files[0];
+            if (!arq) return;
+            const leitor = new FileReader();
+            leitor.onload = () => {
+                try {
+                    const obj = JSON.parse(leitor.result);
+                    const novo = normalizar(obj && obj.dados ? obj.dados : obj);
+                    const n = TIPOS.reduce((a, t) => a + novo[t].length, 0);
+                    if (!confirm(`Importar ${n} registros? Isso substitui os dados atuais deste aparelho.`)) return;
+                    try { localStorage.setItem(CHAVE + '_antes_importar', JSON.stringify(dados)); } catch (_) {}
+                    dados = novo;
+                    gravar();
+                    TIPOS.forEach(renderLista);
+                    atualizarTelasAbertas();
+                    renderizarExtratoGeral();
+                    alert('Backup importado com sucesso!');
+                } catch (e) {
+                    alert('Arquivo de backup inválido.');
+                }
+            };
+            leitor.readAsText(arq);
+            input.value = '';
+        }
+
+        // ---------- Início ----------
+        document.querySelectorAll('input[type="date"]').forEach(i => i.value = hojeLocal());
+        document.getElementById('filtro-mes').value = hojeLocal().slice(0, 7);
+        renderLista('clientes');
+        renderizarExtratoGeral();
+        try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_) {}
     </script>
 </body>
 </html>
